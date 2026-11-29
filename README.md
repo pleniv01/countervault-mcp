@@ -67,3 +67,6 @@ Set `COUNTERVAULT_RESTORE_QUARANTINE=true` before a database restore and keep th
 
 
 Quick Start uses a small calibration sample before further Gmail collection. Its web UI asks whether results are on the right track. Continuing, providing search corrections or relevant/irrelevant examples, and creating the proposed folder happen only in Countervault. The server can use the confirmed correction to revise AI search planning and relevance checks; this assistant cannot approve another sample or imply a scan ran through MCP. Low-relevance suggestions are omitted by the shared server read path. A missing result is not proof of absence. Offer the returned private review link and preserve the distinction between temporary suggestions and saved receipts.
+
+
+Quick Start setup separates connecting a source, choosing its search scope and pressing Start scan. Refreshing status does not connect or scan. Drive currently reviews selected files; folder-based discovery is planned as a separate opt-in read-only connection and is not live yet. Send users to the web source cards for connected/not-connected status, cancelled-choice remedies and the explicit Gmail-only path. This assistant cannot perform these setup actions.
