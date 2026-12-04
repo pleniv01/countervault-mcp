@@ -1,3 +1,4 @@
+import {beginOperation,completeOperation,discardOperation} from './operation-cache.mjs';
 import { recordOrigin } from './record-origin.mjs';
 import { z } from 'zod';
 import { hashToken } from './oauth-store.mjs';
@@ -6,6 +7,7 @@ const uuid = z.string().uuid();
 const requestId = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/).describe('Unique operation ID. Reuse the same ID for an identical retry; never mint a new ID merely because a response timed out.');
 const versionFields=r=>({version_id:r.id,item_id:r.version_root_id||r.item_id||r.id,version_no:r.version_no||1,supersedes_record_id:r.supersedes_record_id||null,...(typeof r.is_current==='boolean'?{is_current:r.is_current}:{})});
 const storageFields=r=>({...(['stored','linked'].includes(r.storage_mode)?{storage_mode:r.storage_mode}:{}),...(typeof r.content_stored==='boolean'?{content_stored:r.content_stored}:{})});
+const fingerprintFields=r=>r.source_type==='drive'&&r.metadata?.fingerprintRepresentation==='application/pdf'&&['document','spreadsheet','presentation'].some(kind=>r.metadata?.sourceMimeType==='application/vnd.google-apps.'+kind)?{fingerprint_representation:'application/pdf',source_mime_type:r.metadata.sourceMimeType}:{};
 const cleanReceipt = r => ({ id: r.id, receipt_number: r.receipt_number, manifest_hash: r.manifest_hash, status: r.status,
   access_policy: r.access_policy, generated_at: r.generated_at, anchor_status: r.anchor_status });
 const cleanFolder = f => ({ id: f.id, title: f.title, context: f.context, permission_level: f.permission_level,
@@ -14,22 +16,16 @@ const cleanFolder = f => ({ id: f.id, title: f.title, context: f.context, permis
 export async function runOnce(provider, auth, id, operation, payload, run) {
   const { store } = provider;
   const payloadHash = hashToken(JSON.stringify(payload));
-  const inserted = await store.q(`INSERT INTO ${store.schema}.operations(grant_id,request_id,operation,payload_hash) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING request_id`,
-    [auth.extra.grantId, id, operation, payloadHash]);
-  if (!inserted.rowCount) {
-    const previous = (await store.q(`SELECT * FROM ${store.schema}.operations WHERE grant_id=$1 AND request_id=$2`, [auth.extra.grantId, id])).rows[0];
-    if (previous.operation !== operation || previous.payload_hash !== payloadHash) throw new Error('This request ID belongs to different content. Review the intended action before starting a new operation.');
-    if (previous.status === 'complete') return { ...previous.result, repeated_request: true };
-    throw new Error('This operation is in progress or its outcome is uncertain. Inspect the folder in Countervault before creating a new request. No automatic retry was performed.');
-  }
+  const previous=await beginOperation(store,auth.extra.grantId,id,operation,payloadHash);
+  if(previous)return {...previous,repeated_request:true};
   try {
     const result = await run();
-    await store.q(`UPDATE ${store.schema}.operations SET status='complete',result=$3 WHERE grant_id=$1 AND request_id=$2`, [auth.extra.grantId, id, result]);
+    if(!await completeOperation(store,auth.extra.grantId,id,result))throw Object.assign(new Error('Saved content changed or was deleted while this action was completing. Review Countervault; do not repeat this action with a new request ID.'),{operationCompleted:true});
     return result;
   } catch (error) {
     // HTTP errors known to precede a write (auth, permission, validation, billing)
     // may be retried with the same operation ID after the cause is addressed.
-    if ([400, 401, 402, 403, 404, 413, 429].includes(error.status)) await store.q(`DELETE FROM ${store.schema}.operations WHERE grant_id=$1 AND request_id=$2`, [auth.extra.grantId, id]);
+    if ([400, 401, 402, 403, 404, 413, 429].includes(error.status)) await discardOperation(store,auth.extra.grantId,id);
     throw error;
   }
 }
@@ -83,12 +79,12 @@ export function registerAccountTools(server, provider, auth) {
         next_offset: offset + limit < folders.length ? offset + limit : null };
     });
   register('get_folder', 'Read a Countervault folder',
-    'Read current versions in a selected account folder; use get_record_history for superseded versions, its note text/entry metadata and receipt summaries under existing access permissions. Use a folder ID returned by list_folders or create_folder. Preserve tier and content_origin: user_authored records are user statements, not independently established facts. Preserve storage_mode and content_stored when returned; a fingerprint does not imply a saved copy. Uploads, explicit file-version replacement and downloads happen in the Countervault website; do not copy or upload linked content through an assistant. Does not download original files or expose participant emails or sharing tokens.',
+    'Read current versions in a selected account folder; use get_record_history for superseded versions, its note text/entry metadata and receipt summaries under existing access permissions. Use a folder ID returned by list_folders or create_folder. Preserve tier and content_origin: user_authored records are user statements, not independently established facts. Preserve storage_mode and content_stored when returned; a fingerprint does not imply a saved copy. For native Google documents, preserve fingerprint_representation and source_mime_type: the hash describes a PDF export, not native document bytes. Uploads, explicit file-version replacement and downloads happen in the Countervault website; do not copy or upload linked content through an assistant. Does not download original files or expose participant emails or sharing tokens.',
     { folder_id: uuid, offset: z.number().int().min(0).max(10000).default(0), limit: z.number().int().min(1).max(50).default(20) }, false,
     async ({ folder_id, offset, limit }, call) => {
       const result = await call('/api/folders/' + folder_id);
       const records=result.records.filter(record=>record.is_current!==false);
-      return { folder: cleanFolder(result.folder), records: records.slice(offset, offset + limit).map(r => ({ id: r.id, ...recordOrigin(r), ...versionFields(r), ...storageFields(r),
+      return { folder: cleanFolder(result.folder), records: records.slice(offset, offset + limit).map(r => ({ id: r.id, ...recordOrigin(r), ...versionFields(r), ...storageFields(r), ...fingerprintFields(r),
         title: r.metadata?.title || r.original_filename, sha256: r.sha256, byte_size: r.byte_size, source_type: r.source_type,
         claimed_at: r.captured_at, attested_at: r.attested_at, saved_at: r.created_at,
         ...(r.source_type === 'typed_note' ? { note_text: String(r.metadata?.text || '').slice(0, 20000), note_truncated: Boolean(r.note_truncated) || String(r.metadata?.text || '').length > 20000 } : {}) })),
@@ -99,7 +95,7 @@ export function registerAccountTools(server, provider, auth) {
     'Read saved versions of a selected entry under the same folder permissions. Earlier notes and receipts are preserved. Preserve source labels; a correction does not establish truth. Returns private note text, truncated explicitly when necessary; does not download original files.',
     {folder_id:uuid,record_id:uuid,before_version:z.number().int().min(1).max(2147483647).optional()},false,async({folder_id,record_id,before_version},call)=>{
       const result=await call(`/api/folders/${folder_id}/records/${record_id}/history${before_version?'/'+before_version:''}`);
-      return {item_id:result.item_id,current_version_id:result.current_version_id,total_versions:result.total_versions,next_before_version:result.next_before_version,versions:result.versions.map(r=>({id:r.id,...recordOrigin(r),...versionFields(r), ...storageFields(r),title:r.metadata?.title||r.original_filename,sha256:r.sha256,source_type:r.source_type,reason:r.reason,saved_at:r.created_at,can_correct:r.can_correct,
+      return {item_id:result.item_id,current_version_id:result.current_version_id,total_versions:result.total_versions,next_before_version:result.next_before_version,versions:result.versions.map(r=>({id:r.id,...recordOrigin(r),...versionFields(r), ...storageFields(r), ...fingerprintFields(r),title:r.metadata?.title||r.original_filename,sha256:r.sha256,source_type:r.source_type,reason:r.reason,saved_at:r.created_at,can_correct:r.can_correct,
         ...(r.source_type==='typed_note'?{note_text:String(r.metadata?.text||'').slice(0,20000),note_truncated:Boolean(r.note_truncated)||String(r.metadata?.text||'').length>20000}:{})}))};
     });
   register('create_folder', 'Create a private Countervault folder',
