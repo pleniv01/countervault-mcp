@@ -70,3 +70,8 @@ Quick Start uses a small calibration sample before further Gmail collection. Its
 
 
 Quick Start setup separates connecting a source, choosing its search scope and pressing Start scan. Refreshing status does not connect or scan. Drive currently reviews selected files; folder-based discovery is planned as a separate opt-in read-only connection and is not live yet. Send users to the web source cards for connected/not-connected status, cancelled-choice remedies and the explicit Gmail-only path. This assistant cannot perform these setup actions.
+
+
+### Record arrival labels
+
+When the API returns `origin`, preserve `captured` versus `collected` in folder reads and report citations independently of `content_origin` (user-authored statement versus external record). Quick Start selections are receipted into a private pending Inbox in the web app before the user files them. Existing assistant tools read permitted filed folders and do not access pending Inbox items or perform filing. Tool names and permission scopes are unchanged.
